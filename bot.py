@@ -35,7 +35,7 @@ def patch_opus_decoder():
         except discord.opus.OpusError:
             return b""
         except Exception as e:
-            print(f"Opus 디코딩 예외 무시: {e}")
+            print(f"Opus 디코딩 예외 무시: {e}", flush=True)
             return b""
 
     decoder_cls.decode = safe_decode
@@ -102,10 +102,8 @@ class RealtimeTranslateSink(voice_recv.AudioSink):
             self.user_buffers[uid].extend(pcm)
 
             self.loop.call_soon_threadsafe(self._schedule_process, user)
-        except discord.opus.OpusError:
-            return
         except Exception as e:
-            print(f"오디오 쓰기 오류: {e}")
+            print(f"오디오 쓰기 오류: {e}", flush=True)
 
     async def process_audio(self, user: discord.abc.User):
         pcm_data = bytes(self.user_buffers.pop(user.id, b""))
@@ -113,8 +111,9 @@ class RealtimeTranslateSink(voice_recv.AudioSink):
         if timer is not None:
             timer.cancel()
 
-        # 0.5초 미만의 짧은 잡음 무시 (48kHz, 스테레오, 16bit 기준 약 192,000 bytes/s -> 0.5s 약 96,000 bytes)
-        if len(pcm_data) < 96000:
+        print(f"[진단] {user.display_name} PCM 바이트 수: {len(pcm_data)}", flush=True)
+        # 약 0.25초 미만의 극히 짧은 잡음 무시 (48kHz, 스테레오, 16bit 기준 초당 약 192,000 bytes)
+        if len(pcm_data) < 48000:
             return
 
         wav_io = io.BytesIO()
@@ -135,7 +134,8 @@ class RealtimeTranslateSink(voice_recv.AudioSink):
                 response_format="text",
             )
             text = (transcription or "").strip()
-            if not text or len(text) < 2:
+            print(f"[진단] Whisper 원문: {text!r}", flush=True)
+            if not text:
                 return
 
             # 2단계: Gemini로 한<->일 자동 판별 및 번역
@@ -150,12 +150,14 @@ class RealtimeTranslateSink(voice_recv.AudioSink):
                 contents=prompt,
             )
             translated = (res.text or "").strip()
+            print(f"[진단] Gemini 번역: {translated!r}", flush=True)
             if not translated:
                 return
 
             await self.text_channel.send(f"**{user.display_name}**: {text}\n└ 🌐 {translated}")
+            print("[진단] 채팅 전송 완료", flush=True)
         except Exception as e:
-            print(f"오류 발생: {e}")
+            print(f"[진단] 처리 오류: {e}", flush=True)
 
     def cleanup(self):
         def _clear_all():
