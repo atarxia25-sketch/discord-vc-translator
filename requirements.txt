@@ -1,0 +1,5 @@
+discord.py[voice]>=2.4.0
+discord-ext-voice-recv>=0.5.0
+groq>=0.11.0
+google-genai>=0.3.0
+python-dotenv>=1.0.0
