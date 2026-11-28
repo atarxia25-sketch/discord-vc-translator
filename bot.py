@@ -19,9 +19,31 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 groq_client = Groq(api_key=GROQ_API_KEY)
 gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
+
+def patch_opus_decoder():
+    """손상된 Opus 패킷으로 인해 PacketRouter 스레드가 중단되지 않도록 방어"""
+    original_decode = discord.opus.OpusDecoder.decode
+
+    def safe_decode(self, data, *, fec=False):
+        if not data:
+            return b""
+        try:
+            return original_decode(self, data, fec=fec)
+        except discord.opus.OpusError:
+            return b""
+        except Exception as e:
+            print(f"Opus 디코딩 예외 무시: {e}")
+            return b""
+
+    discord.opus.OpusDecoder.decode = safe_decode
+
+
+patch_opus_decoder()
+
 intents = discord.Intents.default()
 intents.message_content = True
 intents.voice_states = True
+
 
 class TranslatorBot(commands.Bot):
     def __init__(self):
@@ -31,7 +53,9 @@ class TranslatorBot(commands.Bot):
         # 슬래시 명령어(/join, /leave) 동기화
         await self.tree.sync()
 
+
 bot = TranslatorBot()
+
 
 # 음성 채널의 소리를 받아 0.8초 침묵 단위로 끊어 번역하는 클래스
 class RealtimeTranslateSink(voice_recv.AudioSink):
@@ -39,32 +63,54 @@ class RealtimeTranslateSink(voice_recv.AudioSink):
         super().__init__()
         self.text_channel = text_channel
         self.loop = loop
-        self.user_buffers = {}
-        self.user_timers = {}
+        self.user_buffers: dict[int, bytearray] = {}
+        self.user_timers: dict[int, asyncio.TimerHandle] = {}
 
     def wants_opus(self) -> bool:
         return False
 
-    def write(self, user, data: voice_recv.VoiceData):
-        if user is None or user.bot:
+    def _schedule_process(self, user: discord.abc.User):
+        """메인 이벤트 루프 스레드에서 안전하게 0.8초 타이머를 재설정"""
+        if self.loop.is_closed():
             return
         uid = user.id
-        if uid not in self.user_buffers:
-            self.user_buffers[uid] = bytearray()
-        self.user_buffers[uid].extend(data.pcm)
+        existing_timer = self.user_timers.pop(uid, None)
+        if existing_timer is not None:
+            existing_timer.cancel()
 
-        # 말이 멈춘 뒤 0.8초가 지나면 한 문장으로 확정하여 처리
-        if uid in self.user_timers:
-            self.user_timers[uid].cancel()
-        self.user_timers[uid] = self.loop.call_later(
-            0.8, lambda: asyncio.run_coroutine_threadsafe(self.process_audio(user), self.loop)
-        )
+        def _trigger():
+            self.user_timers.pop(uid, None)
+            if not self.loop.is_closed():
+                asyncio.run_coroutine_threadsafe(self.process_audio(user), self.loop)
 
-    async def process_audio(self, user):
+        self.user_timers[uid] = self.loop.call_later(0.8, _trigger)
+
+    def write(self, user, data: voice_recv.VoiceData):
+        if user is None or getattr(user, "bot", False):
+            return
+        try:
+            pcm = getattr(data, "pcm", None)
+            if not pcm:
+                return
+
+            uid = user.id
+            if uid not in self.user_buffers:
+                self.user_buffers[uid] = bytearray()
+            self.user_buffers[uid].extend(pcm)
+
+            self.loop.call_soon_threadsafe(self._schedule_process, user)
+        except discord.opus.OpusError:
+            return
+        except Exception as e:
+            print(f"오디오 쓰기 오류: {e}")
+
+    async def process_audio(self, user: discord.abc.User):
         pcm_data = bytes(self.user_buffers.pop(user.id, b""))
-        self.user_timers.pop(user.id, None)
+        timer = self.user_timers.pop(user.id, None)
+        if timer is not None:
+            timer.cancel()
 
-        # 0.5초 미만의 짧은 잡음 무시 (48kHz, 스테레오, 16bit 기준)
+        # 0.5초 미만의 짧은 잡음 무시 (48kHz, 스테레오, 16bit 기준 약 192,000 bytes/s -> 0.5s 약 96,000 bytes)
         if len(pcm_data) < 96000:
             return
 
@@ -83,9 +129,9 @@ class RealtimeTranslateSink(voice_recv.AudioSink):
                 groq_client.audio.transcriptions.create,
                 file=(wav_io.name, wav_io.read()),
                 model="whisper-large-v3-turbo",
-                response_format="text"
+                response_format="text",
             )
-            text = transcription.strip()
+            text = (transcription or "").strip()
             if not text or len(text) < 2:
                 return
 
@@ -98,40 +144,77 @@ class RealtimeTranslateSink(voice_recv.AudioSink):
             res = await asyncio.to_thread(
                 gemini_client.models.generate_content,
                 model="gemini-2.5-flash",
-                contents=prompt
+                contents=prompt,
             )
-            translated = res.text.strip()
+            translated = (res.text or "").strip()
+            if not translated:
+                return
 
             await self.text_channel.send(f"**{user.display_name}**: {text}\n└ 🌐 {translated}")
         except Exception as e:
             print(f"오류 발생: {e}")
 
     def cleanup(self):
-        for timer in self.user_timers.values():
-            timer.cancel()
-        self.user_buffers.clear()
+        def _clear_all():
+            for timer in self.user_timers.values():
+                timer.cancel()
+            self.user_timers.clear()
+            self.user_buffers.clear()
+
+        if not self.loop.is_closed():
+            try:
+                self.loop.call_soon_threadsafe(_clear_all)
+            except RuntimeError:
+                _clear_all()
+        else:
+            _clear_all()
+
 
 @bot.tree.command(name="join", description="음성 채널에 입장하여 한일 실시간 번역을 시작합니다")
 async def join(interaction: discord.Interaction):
     if not interaction.user.voice or not interaction.user.voice.channel:
-        await interaction.response.send_message("먼저 음성 채널에 들어간 뒤 `/join`을 입력해 주세요.", ephemeral=True)
+        await interaction.response.send_message(
+            "먼저 음성 채널에 들어간 뒤 `/join`을 입력해 주세요.", ephemeral=True
+        )
         return
 
     vc_channel = interaction.user.voice.channel
+    sink = RealtimeTranslateSink(interaction.channel, bot.loop)
+
     if interaction.guild.voice_client:
-        await interaction.guild.voice_client.move_to(vc_channel)
+        vc = interaction.guild.voice_client
+        await vc.move_to(vc_channel)
+        if isinstance(vc, voice_recv.VoiceRecvClient):
+            try:
+                vc.stop_listening()
+            except Exception:
+                pass
+            vc.listen(sink)
     else:
         vc = await vc_channel.connect(cls=voice_recv.VoiceRecvClient)
-        vc.listen(RealtimeTranslateSink(interaction.channel, bot.loop))
+        vc.listen(sink)
 
-    await interaction.response.send_message(f"🎙️ **{vc_channel.name}** 채널에 입장했습니다. 한⇔일 실시간 번역을 시작합니다.")
+    await interaction.response.send_message(
+        f"🎙️ **{vc_channel.name}** 채널에 입장했습니다. 한⇔일 실시간 번역을 시작합니다."
+    )
+
 
 @bot.tree.command(name="leave", description="번역을 종료하고 음성 채널에서 퇴장합니다")
 async def leave(interaction: discord.Interaction):
     if interaction.guild.voice_client:
-        await interaction.guild.voice_client.disconnect()
+        vc = interaction.guild.voice_client
+        if isinstance(vc, voice_recv.VoiceRecvClient):
+            try:
+                vc.stop_listening()
+            except Exception:
+                pass
+        await vc.disconnect()
         await interaction.response.send_message("👋 음성 채널에서 퇴장했습니다.")
     else:
         await interaction.response.send_message("Bot이 음성 채널에 없습니다.", ephemeral=True)
+
+
+if not DISCORD_TOKEN:
+    raise RuntimeError("DISCORD_TOKEN 환경 변수가 설정되어 있지 않습니다.")
 
 bot.run(DISCORD_TOKEN)
