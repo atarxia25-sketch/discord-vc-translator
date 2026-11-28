@@ -3,7 +3,6 @@ import io
 import wave
 import asyncio
 import discord
-from discord import app_commands
 from discord.ext import commands, voice_recv
 from groq import Groq
 from google import genai
@@ -21,8 +20,12 @@ gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
 
 def patch_opus_decoder():
-    """손상된 Opus 패킷으로 인해 PacketRouter 스레드가 중단되지 않도록 방어"""
-    original_decode = discord.opus.OpusDecoder.decode
+    """존재하는 discord.opus.Decoder 클래스가 있을 경우 손상된 패킷 예외를 방어"""
+    decoder_cls = getattr(discord.opus, "Decoder", None)
+    if decoder_cls is None or not hasattr(decoder_cls, "decode"):
+        return
+
+    original_decode = decoder_cls.decode
 
     def safe_decode(self, data, *, fec=False):
         if not data:
@@ -35,7 +38,7 @@ def patch_opus_decoder():
             print(f"Opus 디코딩 예외 무시: {e}")
             return b""
 
-    discord.opus.OpusDecoder.decode = safe_decode
+    decoder_cls.decode = safe_decode
 
 
 patch_opus_decoder()
