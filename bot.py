@@ -146,7 +146,7 @@ class RealtimeTranslateSink(voice_recv.AudioSink):
             )
             res = await asyncio.to_thread(
                 gemini_client.models.generate_content,
-                model="gemini-2.5-flash",
+                model="gemini-3.0-flash",
                 contents=prompt,
             )
             translated = (res.text or "").strip()
